@@ -20,9 +20,10 @@ export default function LandingPage() {
   const [liveCount, setLiveCount] = useState(16);
 
   useEffect(() => {
-    apiRequest('/incidents')
+    apiRequest('/incidents/public-stats')
       .then((res) => {
-        if (typeof res.count === 'number') setLiveCount(res.count);
+        const count = res.totalIncidents ?? res.count;
+        if (typeof count === 'number') setLiveCount(count);
       })
       .catch(() => {});
   }, []);

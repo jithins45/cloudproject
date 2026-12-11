@@ -63,6 +63,30 @@ export function authenticate(req, res, next) {
   }
 }
 
+export function optionalAuthenticate(req, res, next) {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) {
+    req.user = null;
+    return next();
+  }
+
+  const secret = getJwtSecret();
+  const token = header.slice(7).trim();
+  try {
+    const payload = jwt.verify(token, secret);
+    req.user = {
+      id: payload.sub,
+      email: payload.email,
+      name: payload.name,
+      role: payload['custom:role'] || payload.role || 'citizen',
+      teamId: payload['custom:teamId'] || payload.teamId || null,
+    };
+  } catch {
+    req.user = null;
+  }
+  return next();
+}
+
 export function authorizeRoles(...roles) {
   return (req, res, next) => {
     if (!req.user) {

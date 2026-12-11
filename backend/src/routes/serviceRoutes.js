@@ -13,7 +13,7 @@ const router = Router();
 
 router.get('/services/nearby', getNearbyServices);
 router.get('/analytics', authenticate, authorizeRoles('admin', 'dispatcher'), getAnalytics);
-router.get('/notifications', authenticate, authorizeRoles('admin', 'dispatcher', 'team'), getNotifications);
+router.get('/notifications', authenticate, authorizeRoles('admin', 'dispatcher'), getNotifications);
 
 router.post('/uploads/presign', requestUploadPresign);
 router.put(

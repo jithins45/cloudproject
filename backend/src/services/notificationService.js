@@ -17,13 +17,12 @@ function getSnsClient() {
 /**
  * Send notification via AWS SNS (or record in Mock notification log when in Mock Mode).
  */
-export async function sendNotification({ event, subject, message, recipientPhone, targetRole, metadata = {} }) {
+export async function sendNotification({ event, subject, message, targetRole, metadata = {} }) {
   const entry = {
     id: `NTF-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
     event,
     subject,
     message,
-    recipientPhone: recipientPhone || null,
     targetRole: targetRole || 'dispatcher',
     metadata,
     mode: isMockMode() ? 'mock' : 'aws-sns',
@@ -44,7 +43,6 @@ export async function sendNotification({ event, subject, message, recipientPhone
     Message: JSON.stringify({
       event,
       message,
-      recipientPhone,
       targetRole,
       metadata,
       sentAt: entry.sentAt,

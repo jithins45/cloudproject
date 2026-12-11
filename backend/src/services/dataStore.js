@@ -89,6 +89,28 @@ export async function getIncidentById(id) {
   return match ? enrichIncident(match) : null;
 }
 
+export async function getIncidentByTrackingId(trackingId) {
+  const normalized = String(trackingId || '').trim().toUpperCase();
+  if (!normalized) return null;
+
+  if (isMockMode()) {
+    const found = memoryStore.incidents.find(
+      (inc) => inc.trackingId.toUpperCase() === normalized
+    );
+    return found ? enrichIncident(found) : null;
+  }
+
+  const scan = await getDocClient().send(
+    new ScanCommand({
+      TableName: TABLES.incidents(),
+      FilterExpression: 'trackingId = :tid',
+      ExpressionAttributeValues: { ':tid': normalized },
+    })
+  );
+  const match = scan.Items?.[0];
+  return match ? enrichIncident(match) : null;
+}
+
 export async function createIncident(incident) {
   if (isMockMode()) {
     memoryStore.incidents.unshift(incident);

@@ -205,7 +205,8 @@ export default function TrackReportPage() {
                       {data.assignedTeam.name} ({data.assignedTeam.callsign})
                     </p>
                     <p className="text-xs text-slate-300">
-                      Team Lead: {data.assignedTeam.leadName} · {data.assignedTeam.leadPhone}
+                      Team Lead: {data.assignedTeam.leadName}
+                      {data.assignedTeam.leadPhone ? ` · ${data.assignedTeam.leadPhone}` : ''}
                     </p>
                     {data.assignedResource && (
                       <p className="text-xs text-slate-400">

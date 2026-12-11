@@ -76,7 +76,7 @@ export default function TeamViewPage() {
           </div>
 
           <div className="flex items-center gap-2">
-            {assignment?.allTeams?.length > 0 && (
+            {assignment?.allTeams?.length > 1 && (
               <select
                 value={selectedTeamId}
                 onChange={(e) => setSelectedTeamId(e.target.value)}

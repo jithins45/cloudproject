@@ -61,3 +61,8 @@ export const registerSchema = z.object({
   password: z.string().min(6),
   role: z.enum(['citizen', 'dispatcher', 'admin', 'team']).optional().default('citizen'),
 });
+
+export const updateTeamLocationSchema = z.object({
+  lat: z.number().finite().min(-90, 'Latitude must be between -90 and 90').max(90, 'Latitude must be between -90 and 90'),
+  lng: z.number().finite().min(-180, 'Longitude must be between -180 and 180').max(180, 'Longitude must be between -180 and 180'),
+});

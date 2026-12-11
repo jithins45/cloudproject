@@ -1,6 +1,7 @@
 import {
   listIncidents,
   getIncidentById,
+  getIncidentByTrackingId,
   createIncident,
   saveIncident,
   listTeams,
@@ -23,9 +24,66 @@ import {
 } from '../utils/validators.js';
 import { sendNotification } from '../services/notificationService.js';
 
+function buildPublicIncidentResponse(incident, assignedTeam, assignedResource) {
+  const { reporter, ...safeIncident } = incident;
+  const reporterName = reporter?.name;
+  const sanitizedTimeline = (incident.timeline || []).map((entry) => ({
+    ...entry,
+    actor:
+      entry.status === 'reported' || (reporterName && entry.actor === reporterName)
+        ? 'Citizen'
+        : entry.actor,
+  }));
+
+  return {
+    incident: {
+      ...safeIncident,
+      timeline: sanitizedTimeline,
+    },
+    assignedTeam: assignedTeam
+      ? {
+          id: assignedTeam.id,
+          name: assignedTeam.name,
+          callsign: assignedTeam.callsign,
+          role: assignedTeam.role,
+          status: assignedTeam.status,
+          location: assignedTeam.location,
+          leadName: assignedTeam.leadName,
+        }
+      : null,
+    assignedResource: assignedResource
+      ? {
+          id: assignedResource.id,
+          name: assignedResource.name,
+          type: assignedResource.type,
+          plateNumber: assignedResource.plateNumber,
+          status: assignedResource.status,
+          location: assignedResource.location,
+        }
+      : null,
+  };
+}
+
+export async function getPublicStats(req, res) {
+  const incidents = await listIncidents();
+  const activeIncidents = incidents.filter((i) => i.status !== 'resolved').length;
+  return res.json({
+    totalIncidents: incidents.length,
+    activeIncidents,
+    resolvedIncidents: incidents.length - activeIncidents,
+    count: incidents.length,
+  });
+}
+
 export async function getIncidents(req, res) {
   const { type, status, severity, search } = req.query;
   let items = await listIncidents();
+
+  if (req.user?.role === 'team') {
+    items = req.user.teamId
+      ? items.filter((i) => i.assignedTeamId === req.user.teamId)
+      : [];
+  }
 
   if (type && type !== 'all') {
     items = items.filter((i) => i.type === type);
@@ -51,9 +109,27 @@ export async function getIncidents(req, res) {
 }
 
 export async function getIncidentDetail(req, res) {
-  const incident = await getIncidentById(req.params.id);
+  const role = req.user?.role;
+  const isAdminOrDispatcher = role === 'admin' || role === 'dispatcher';
+  const isTeamUser = role === 'team';
+
+  const incident = isAdminOrDispatcher || isTeamUser
+    ? await getIncidentById(req.params.id)
+    : await getIncidentByTrackingId(req.params.id);
+
   if (!incident) {
     return res.status(404).json({ error: 'Incident not found. Please verify your tracking ID.' });
+  }
+
+  const ownsIncident =
+    isTeamUser && Boolean(req.user.teamId && incident.assignedTeamId === req.user.teamId);
+
+  if (isTeamUser && !ownsIncident) {
+    const queriedByTrackingId =
+      incident.trackingId.toUpperCase() === String(req.params.id || '').trim().toUpperCase();
+    if (!queriedByTrackingId) {
+      return res.status(403).json({ error: 'You can only access internal incident details assigned to your team' });
+    }
   }
 
   const [teams, resources] = await Promise.all([listTeams(), listResources()]);
@@ -63,6 +139,10 @@ export async function getIncidentDetail(req, res) {
   const assignedResource = incident.assignedResourceId
     ? resources.find((r) => r.id === incident.assignedResourceId) || null
     : null;
+
+  if (!isAdminOrDispatcher && !ownsIncident) {
+    return res.json(buildPublicIncidentResponse(incident, assignedTeam, assignedResource));
+  }
 
   const nearestTeams = rankNearestTeams(incident, teams, resources);
 
@@ -128,8 +208,7 @@ export async function reportIncident(req, res) {
   await sendNotification({
     event: 'INCIDENT_CREATED',
     subject: `[${data.severity.toUpperCase()}] New ${data.type} incident (${trackingId})`,
-    message: `${data.description} at ${data.location.address}. Reporter: ${data.reporter.name} (${data.reporter.phone})`,
-    recipientPhone: data.reporter.phone,
+    message: `${data.description} at ${data.location.address}.`,
     targetRole: 'dispatcher',
     metadata: { incidentId: created.id, trackingId },
   });
@@ -226,7 +305,6 @@ export async function assignTeamToIncident(req, res) {
     event: 'TEAM_ASSIGNED',
     subject: `Dispatch Order: ${team.callsign} → ${incident.trackingId}`,
     message: `${team.name} assigned to ${incident.type} (${incident.severity}) at ${incident.location.address}.`,
-    recipientPhone: team.leadPhone,
     targetRole: 'team',
     metadata: { incidentId: incident.id, trackingId: incident.trackingId, teamId: team.id },
   });
@@ -255,8 +333,8 @@ export async function updateIncidentStatus(req, res) {
     });
   }
 
-  // If role is 'team', ensure they own this incident
-  if (req.user?.role === 'team' && req.user.teamId && incident.assignedTeamId !== req.user.teamId) {
+  // If role is 'team', ensure they have a valid teamId and own this incident
+  if (req.user?.role === 'team' && (!req.user.teamId || incident.assignedTeamId !== req.user.teamId)) {
     return res.status(403).json({ error: 'You can only update incidents assigned to your team' });
   }
 
@@ -312,7 +390,6 @@ export async function updateIncidentStatus(req, res) {
     event: 'INCIDENT_STATUS_UPDATED',
     subject: `Status Update: ${incident.trackingId} is now ${nextStatus.toUpperCase()}`,
     message: `Incident ${incident.trackingId} transitioned to ${nextStatus}.`,
-    recipientPhone: incident.reporter?.phone,
     targetRole: 'citizen',
     metadata: { incidentId: incident.id, trackingId: incident.trackingId, status: nextStatus },
   });
