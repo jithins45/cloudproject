@@ -1,7 +1,25 @@
 import jwt from 'jsonwebtoken';
 
-function getJwtSecret() {
-  return process.env.JWT_SECRET || 'dev-resqcloud-local-secret-do-not-use-in-prod';
+const MIN_PROD_JWT_SECRET_LENGTH = 32;
+
+export function getJwtSecret() {
+  const secret = process.env.JWT_SECRET?.trim();
+  if (!secret) {
+    throw new Error(
+      'JWT_SECRET environment variable is required. Set a private secret in backend/.env for local development or in your deployment environment.'
+    );
+  }
+  if (process.env.NODE_ENV === 'production' && secret.length < MIN_PROD_JWT_SECRET_LENGTH) {
+    throw new Error(
+      `JWT_SECRET must be at least ${MIN_PROD_JWT_SECRET_LENGTH} characters in production.`
+    );
+  }
+  return secret;
+}
+
+export function requireJwtConfigured(req, res, next) {
+  getJwtSecret();
+  next();
 }
 
 export function signToken(user) {
@@ -28,9 +46,10 @@ export function authenticate(req, res, next) {
     return res.status(401).json({ error: 'Authentication required' });
   }
 
+  const secret = getJwtSecret();
   const token = header.slice(7).trim();
   try {
-    const payload = jwt.verify(token, getJwtSecret());
+    const payload = jwt.verify(token, secret);
     req.user = {
       id: payload.sub,
       email: payload.email,

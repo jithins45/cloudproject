@@ -23,6 +23,6 @@
     "helmet": "^8.0.0",
     "jsonwebtoken": "^9.0.2",
     "serverless-http": "^3.2.0",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   }
 }

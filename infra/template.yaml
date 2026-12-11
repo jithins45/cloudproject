@@ -11,7 +11,9 @@ Parameters:
   JwtSecret:
     Type: String
     NoEcho: true
-    Default: replace-with-ssm-or-secrets-manager-value
+    MinLength: 32
+    Description: Explicitly supplied JWT signing secret (minimum 32 characters; never commit secrets)
+    ConstraintDescription: JwtSecret must be at least 32 characters long.
   CorsOrigin:
     Type: String
     Default: '*'

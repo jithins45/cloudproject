@@ -44,9 +44,13 @@ emergency-response-system/
 ## Local Setup & Run Instructions
 
 ### 1. Configure Environment Variables
-Copy the `.env.example` files (already pre-configured for local Mock Mode):
-- `backend/.env` (set `USE_MOCK_MODE=true` for local in-memory mode, or `false` with AWS credentials)
-- `frontend/.env` (optionally add `VITE_GOOGLE_MAPS_API_KEY` for live Google Maps + Directions API)
+Copy the `.env.example` files to `.env` before running locally:
+- `backend/.env`: copy `backend/.env.example`, keep `USE_MOCK_MODE=true` for local in-memory mode (or `false` with AWS credentials), and **set a private `JWT_SECRET`** (required in all environments; must be at least 32 characters in production). You can generate one locally with:
+  ```bash
+  node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+  ```
+  Never commit `backend/.env` or real secrets to version control.
+- `frontend/.env`: copy `frontend/.env.example` (optionally add `VITE_GOOGLE_MAPS_API_KEY` for live Google Maps + Directions API).
 
 #### Backend Variables (`backend/.env.example`)
 | Variable | Description |
@@ -54,7 +58,7 @@ Copy the `.env.example` files (already pre-configured for local Mock Mode):
 | `PORT` | Express port (default `5000`) |
 | `CORS_ORIGIN` | Allowed frontend origin (default `http://localhost:5173`) |
 | `USE_MOCK_MODE` | `true` for in-memory Bengaluru seed data; `false` for AWS DynamoDB/S3/SNS |
-| `JWT_SECRET` | Secret key for signing JWT tokens |
+| `JWT_SECRET` | **Required** private secret key for signing JWT tokens (`>= 32` chars in production; no fallback) |
 | `AWS_REGION` | AWS region (default `ap-south-1`) |
 | `DYNAMODB_INCIDENTS_TABLE` | DynamoDB Incidents table name |
 | `DYNAMODB_RESOURCES_TABLE` | DynamoDB Resources table name |
@@ -112,11 +116,11 @@ npm run dev   # Starts Vite app at http://localhost:5173
 
 ## AWS Serverless Deployment (SAM)
 1. Ensure AWS CLI and AWS SAM CLI are installed and configured.
-2. Deploy the stack from `/infra`:
+2. Deploy the stack from `/infra` (you must explicitly supply a secure `JwtSecret` of at least 32 characters—there is no default):
    ```bash
    cd infra
    sam build
-   sam deploy --guided
+   sam deploy --guided --parameter-overrides JwtSecret="<your-private-32+-char-secret>"
    ```
 3. Seed the DynamoDB tables with initial Bengaluru data:
    ```bash
