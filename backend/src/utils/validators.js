@@ -51,16 +51,37 @@ export const createResourceSchema = z.object({
 export const updateResourceSchema = createResourceSchema.partial();
 
 export const loginSchema = z.object({
-  email: z.string().trim().email(),
-  password: z.string().min(4),
+  email: z.string().trim().email().toLowerCase(),
+  password: z
+    .string()
+    .min(4)
+    .refine((val) => Buffer.byteLength(val, 'utf8') <= 72, {
+      message: 'Password must not exceed 72 UTF-8 bytes',
+    }),
 });
 
-export const registerSchema = z.object({
-  name: z.string().trim().min(2).max(100),
-  email: z.string().trim().email(),
-  password: z.string().min(6),
-  role: z.enum(['citizen', 'dispatcher', 'admin', 'team']).optional().default('citizen'),
-});
+export const registerSchema = z
+  .object({
+    name: z.string().trim().min(2).max(100),
+    email: z.string().trim().email().toLowerCase(),
+    password: z
+      .string()
+      .min(8, 'Password must be at least 8 characters')
+      .max(72, 'Password must not exceed 72 characters')
+      .refine((val) => val.trim().length > 0, {
+        message: 'Password cannot contain only whitespace',
+      })
+      .refine((val) => Buffer.byteLength(val, 'utf8') <= 72, {
+        message: 'Password must not exceed 72 UTF-8 bytes',
+      }),
+    role: z
+      .string()
+      .refine((val) => val === 'citizen', {
+        message: 'Public registration only allows the citizen role',
+      })
+      .optional(),
+  })
+  .strict();
 
 export const updateTeamLocationSchema = z.object({
   lat: z.number().finite().min(-90, 'Latitude must be between -90 and 90').max(90, 'Latitude must be between -90 and 90'),

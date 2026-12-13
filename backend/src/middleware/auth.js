@@ -32,13 +32,13 @@ export function signToken(user) {
       teamId: user.teamId || null,
     },
     getJwtSecret(),
-    { expiresIn: process.env.JWT_EXPIRES_IN || '12h' }
+    { algorithm: 'HS256', expiresIn: process.env.JWT_EXPIRES_IN || '12h' }
   );
 }
 
 /**
  * Cognito-ready authentication middleware.
- * Validates local JWT (or future Cognito JWKS token if COGNITO_USER_POOL_ID is enabled).
+ * Validates local HS256 JWT (or future Cognito JWKS token if COGNITO_USER_POOL_ID is enabled).
  */
 export function authenticate(req, res, next) {
   const header = req.headers.authorization || '';
@@ -46,10 +46,17 @@ export function authenticate(req, res, next) {
     return res.status(401).json({ error: 'Authentication required' });
   }
 
-  const secret = getJwtSecret();
   const token = header.slice(7).trim();
+  if (!token) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+
+  const secret = getJwtSecret();
   try {
-    const payload = jwt.verify(token, secret);
+    const payload = jwt.verify(token, secret, { algorithms: ['HS256'] });
+    if (!payload || typeof payload !== 'object' || typeof payload.sub !== 'string' || !payload.sub) {
+      return res.status(401).json({ error: 'Invalid or expired token' });
+    }
     req.user = {
       id: payload.sub,
       email: payload.email,
@@ -70,10 +77,19 @@ export function optionalAuthenticate(req, res, next) {
     return next();
   }
 
-  const secret = getJwtSecret();
   const token = header.slice(7).trim();
+  if (!token) {
+    req.user = null;
+    return next();
+  }
+
+  const secret = getJwtSecret();
   try {
-    const payload = jwt.verify(token, secret);
+    const payload = jwt.verify(token, secret, { algorithms: ['HS256'] });
+    if (!payload || typeof payload !== 'object' || typeof payload.sub !== 'string' || !payload.sub) {
+      req.user = null;
+      return next();
+    }
     req.user = {
       id: payload.sub,
       email: payload.email,

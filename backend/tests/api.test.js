@@ -1,16 +1,25 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { EventEmitter } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import app from '../src/app.js';
+import authRoutes from '../src/routes/authRoutes.js';
 import incidentRoutes from '../src/routes/incidentRoutes.js';
 import resourceRoutes from '../src/routes/resourceRoutes.js';
 import teamRoutes from '../src/routes/teamRoutes.js';
 import serviceRoutes from '../src/routes/serviceRoutes.js';
-import { login, getMe } from '../src/controllers/authController.js';
+import { login, register, getMe } from '../src/controllers/authController.js';
 import {
+  loginAccountRateLimiter,
+  loginIpRateLimiter,
+  registerRateLimiter,
+  trackingRateLimiter,
+} from '../src/middleware/rateLimit.js';
+import {
+  asyncHandler,
   getIncidentDetail,
   getIncidents,
   getPublicStats,
@@ -29,13 +38,22 @@ import {
   signToken,
 } from '../src/middleware/auth.js';
 import { getRecentNotifications } from '../src/services/notificationService.js';
+import jwt from 'jsonwebtoken';
 import {
   calculatePriorityScore,
   canTransitionStatus,
   haversineDistanceKm,
   rankNearestTeams,
 } from '../src/utils/geo.js';
-import { resetMockStore } from '../src/services/dataStore.js';
+import {
+  createIncident,
+  createUser,
+  findUserByEmail,
+  getIncidentById,
+  getIncidentByTrackingId,
+  resetMockStore,
+  setDocClientForTests,
+} from '../src/services/dataStore.js';
 
 describe('Core Geo & State Machine Algorithms', () => {
   it('computes accurate Haversine distance in Bengaluru', () => {
@@ -130,7 +148,7 @@ describe('REST API End-to-End Flow', () => {
     });
     assert.equal(reportRes.status, 201);
     const reportData = await reportRes.json();
-    assert.ok(reportData.trackingId.startsWith('EMG-2026-'));
+    assert.match(reportData.trackingId, new RegExp(`^EMG-${new Date().getUTCFullYear()}-[0-9A-F]{32}$`));
     const incidentId = reportData.incident.id;
 
     // 3. Dispatcher logs in
@@ -955,5 +973,705 @@ describe('Batch A: Access Control, Team Ownership & Citizen PII Protection', () 
     assert.equal(latest.recipientPhone, undefined);
     assert.equal(latest.message.includes('+91-98111-54321'), false);
     assert.equal(getRecentNotifications(1)[0].recipientPhone, undefined);
+  });
+});
+
+function createExpressMockRes() {
+  const out = new EventEmitter();
+  out.statusCode = 200;
+  out.body = null;
+  out.headers = {};
+  out.headersSent = false;
+  out.writableEnded = false;
+  out.setHeader = (k, v) => {
+    out.headers[k.toLowerCase()] = v;
+  };
+  out.getHeader = (k) => out.headers[k.toLowerCase()];
+  out.append = (k, v) => {
+    out.setHeader(k, v);
+  };
+  out.status = (code) => {
+    out.statusCode = code;
+    return out;
+  };
+  const finish = (data) => {
+    out.body = data;
+    out.headersSent = true;
+    out.writableEnded = true;
+    out.emit('finish');
+    return out;
+  };
+  out.json = finish;
+  out.send = finish;
+  return out;
+}
+
+async function runMiddlewareChain(handlers, { headers = {}, params = {}, query = {}, body = {}, ip = '10.0.0.1' } = {}) {
+  const req = {
+    headers,
+    params,
+    query,
+    body,
+    ip,
+    socket: { remoteAddress: ip },
+    app: { get: (k) => (k === 'trust proxy' ? 1 : undefined) },
+  };
+  const res = createExpressMockRes();
+  let idx = 0;
+
+  async function next(err) {
+    if (err) throw err;
+    const fn = handlers[idx++];
+    if (!fn) return;
+    let nextPromise = null;
+    await fn(req, res, (e) => {
+      nextPromise = next(e);
+      return nextPromise;
+    });
+    if (nextPromise) {
+      await nextPromise;
+    }
+  }
+
+  await next();
+  return { req, res };
+}
+
+describe('Batch B Group 1: Auth Rate Limiting, Async Bcrypt & User IDs', () => {
+  const origJwtSecret = process.env.JWT_SECRET;
+  const origNodeEnv = process.env.NODE_ENV;
+
+  before(() => {
+    process.env.NODE_ENV = 'development';
+    process.env.JWT_SECRET = 'batch-b-group1-secret-at-least-32-chars';
+    resetMockStore();
+  });
+
+  after(() => {
+    if (origJwtSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = origJwtSecret;
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origNodeEnv;
+  });
+
+  it('mounts rate limiters before auth controllers', () => {
+    const authLayers = authRoutes.stack.filter((l) => l.route);
+    const loginLayer = authLayers.find((l) => l.route.path === '/login' && l.route.methods.post);
+    const regLayer = authLayers.find((l) => l.route.path === '/register' && l.route.methods.post);
+    assert.ok(loginLayer.route.stack.length >= 4); // ipLimiter, acctLimiter, requireJwtConfigured, login
+    assert.ok(regLayer.route.stack.length >= 3); // regLimiter, requireJwtConfigured, register
+  });
+
+  it('handles wrong password, unknown email identically, and enforces 72-byte UTF-8 password limit', async () => {
+    const wrongPass = await runMiddlewareChain([login], {
+      body: { email: 'dispatcher@resqcloud.in', password: 'WrongPassword123' },
+    });
+    assert.equal(wrongPass.res.statusCode, 401);
+    assert.equal(wrongPass.res.body.error, 'Invalid email or password');
+
+    const unknownEmail = await runMiddlewareChain([login], {
+      body: { email: 'nobody@resqcloud.in', password: 'WrongPassword123' },
+    });
+    assert.equal(unknownEmail.res.statusCode, 401);
+    assert.equal(unknownEmail.res.body.error, 'Invalid email or password');
+
+    // 40 2-byte UTF-8 chars ('é') = 40 JS chars (< 72), 80 UTF-8 bytes (> 72)
+    const multiByteTooLong = 'é'.repeat(40);
+    assert.equal(multiByteTooLong.length, 40);
+    assert.equal(Buffer.byteLength(multiByteTooLong, 'utf8'), 80);
+    const loginTooLong = await runMiddlewareChain([login], {
+      body: { email: 'dispatcher@resqcloud.in', password: multiByteTooLong },
+    });
+    assert.equal(loginTooLong.res.statusCode, 400);
+
+    const regTooLong = await runMiddlewareChain([register], {
+      body: { name: 'Multi Byte User', email: 'mb@resqcloud.in', password: multiByteTooLong },
+    });
+    assert.equal(regTooLong.res.statusCode, 400);
+  });
+
+  it('registers citizen with UUID user ID and cost-10 async bcrypt hash', async () => {
+    const res = await runMiddlewareChain([register], {
+      body: { name: 'Citizen One', email: 'CitizenOne@ResQCloud.IN', password: 'StrongPass@123' },
+    });
+    assert.equal(res.res.statusCode, 201);
+    assert.ok(res.res.body.token);
+    assert.equal(res.res.body.user.role, 'citizen');
+    assert.equal(res.res.body.user.email, 'citizenone@resqcloud.in');
+    assert.match(res.res.body.user.id, /^USR-[0-9a-f-]{36}$/i);
+
+    // Login with newly registered citizen
+    const loginRes = await runMiddlewareChain([login], {
+      body: { email: 'citizenone@resqcloud.in', password: 'StrongPass@123' },
+    });
+    assert.equal(loginRes.res.statusCode, 200);
+    assert.equal(loginRes.res.body.user.id, res.res.body.user.id);
+  });
+
+  it('enforces login per-account and IP rate limits while skipping successful logins', async () => {
+    const loginChain = [loginIpRateLimiter, loginAccountRateLimiter, requireJwtConfigured, login];
+
+    // 12 successful logins should NOT consume the failed-login allowance
+    for (let i = 0; i < 12; i++) {
+      const ok = await runMiddlewareChain(loginChain, {
+        ip: '198.51.100.10',
+        body: { email: 'dispatcher@resqcloud.in', password: 'Dispatch@123' },
+      });
+      assert.equal(ok.res.statusCode, 200);
+    }
+
+    // 10 failed attempts for same IP + email -> allowed (401); 11th -> 429
+    for (let i = 0; i < 10; i++) {
+      const fail = await runMiddlewareChain(loginChain, {
+        ip: '198.51.100.10',
+        body: { email: 'dispatcher@resqcloud.in', password: 'BadPassword!' },
+      });
+      assert.equal(fail.res.statusCode, 401);
+    }
+    const acctBlocked = await runMiddlewareChain(loginChain, {
+      ip: '198.51.100.10',
+      body: { email: 'dispatcher@resqcloud.in', password: 'Dispatch@123' },
+    });
+    assert.equal(acctBlocked.res.statusCode, 429);
+
+    // Different email on same IP still succeeds up to broader IP limit (30 failures total)
+    const otherAcct = await runMiddlewareChain(loginChain, {
+      ip: '198.51.100.10',
+      body: { email: 'admin@resqcloud.in', password: 'Admin@123' },
+    });
+    assert.equal(otherAcct.res.statusCode, 200);
+
+    // Trigger broader IP limit across distinct emails from a fresh IP
+    for (let i = 0; i < 30; i++) {
+      const fail = await runMiddlewareChain(loginChain, {
+        ip: '198.51.100.20',
+        body: { email: `user${i}@resqcloud.in`, password: 'BadPassword!' },
+      });
+      assert.equal(fail.res.statusCode, 401);
+    }
+    const ipBlocked = await runMiddlewareChain(loginChain, {
+      ip: '198.51.100.20',
+      body: { email: 'admin@resqcloud.in', password: 'Admin@123' },
+    });
+    assert.equal(ipBlocked.res.statusCode, 429);
+  });
+
+  it('enforces registration rate limit per IP with HTTP 429', async () => {
+    const regChain = [registerRateLimiter, requireJwtConfigured, register];
+    for (let i = 0; i < 10; i++) {
+      const res = await runMiddlewareChain(regChain, {
+        ip: '198.51.100.30',
+        body: { name: `User ${i}`, email: `ratereg${i}@resqcloud.in`, password: 'ValidPass@123' },
+      });
+      assert.equal(res.res.statusCode, 201);
+    }
+    const blocked = await runMiddlewareChain(regChain, {
+      ip: '198.51.100.30',
+      body: { name: 'User 11', email: 'ratereg11@resqcloud.in', password: 'ValidPass@123' },
+    });
+    assert.equal(blocked.res.statusCode, 429);
+  });
+});
+
+describe('Batch B Group 2: Registration Validation, EmailIndex Query & JWT Hardening', () => {
+  const origJwtSecret = process.env.JWT_SECRET;
+  const origNodeEnv = process.env.NODE_ENV;
+  const origMockMode = process.env.USE_MOCK_MODE;
+
+  before(() => {
+    process.env.NODE_ENV = 'development';
+    process.env.JWT_SECRET = 'batch-b-group2-secret-at-least-32-chars';
+    resetMockStore();
+  });
+
+  after(() => {
+    setDocClientForTests(null);
+    if (origJwtSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = origJwtSecret;
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origNodeEnv;
+    if (origMockMode === undefined) delete process.env.USE_MOCK_MODE;
+    else process.env.USE_MOCK_MODE = origMockMode;
+  });
+
+  it('rejects privileged role registration explicitly and allows citizen role with email normalization and duplicate rejection', async () => {
+    for (const badRole of ['admin', 'dispatcher', 'team', 'superadmin']) {
+      const res = await runMiddlewareChain([register], {
+        body: {
+          name: 'Privilege Escalation Attempt',
+          email: `${badRole}.attempt@resqcloud.in`,
+          password: 'ValidPass@123',
+          role: badRole,
+        },
+      });
+      assert.equal(res.res.statusCode, 400);
+    }
+
+    // Weak password (< 8 chars) rejected
+    const weakRes = await runMiddlewareChain([register], {
+      body: { name: 'Weak Pass', email: 'weak@resqcloud.in', password: 'short' },
+    });
+    assert.equal(weakRes.res.statusCode, 400);
+
+    // Valid citizen registration with whitespace + uppercase email
+    const okRes = await runMiddlewareChain([register], {
+      body: {
+        name: 'Citizen Normalized',
+        email: '  Norm.User@ResQCloud.IN  ',
+        password: 'ValidPass@123',
+        role: 'citizen',
+      },
+    });
+    assert.equal(okRes.res.statusCode, 201);
+    assert.equal(okRes.res.body.user.email, 'norm.user@resqcloud.in');
+    assert.equal(okRes.res.body.user.role, 'citizen');
+
+    // Duplicate email rejected with 409 regardless of case/spaces
+    const dupRes = await runMiddlewareChain([register], {
+      body: {
+        name: 'Duplicate User',
+        email: 'norm.user@resqcloud.in',
+        password: 'ValidPass@123',
+      },
+    });
+    assert.equal(dupRes.res.statusCode, 409);
+  });
+
+  it('queries EmailIndex GSI in DynamoDB mode instead of scanning table', async () => {
+    process.env.USE_MOCK_MODE = 'false';
+    let capturedCmd = null;
+    setDocClientForTests({
+      send: async (cmd) => {
+        capturedCmd = cmd;
+        return { Items: [{ id: 'USR-1', email: 'gsi@resqcloud.in', role: 'citizen' }] };
+      },
+    });
+
+    try {
+      const user = await findUserByEmail('  GSI@ResQCloud.IN  ');
+      assert.equal(user.id, 'USR-1');
+      assert.equal(capturedCmd.constructor.name, 'QueryCommand');
+      assert.equal(capturedCmd.input.IndexName, 'EmailIndex');
+      assert.equal(capturedCmd.input.KeyConditionExpression, 'email = :email');
+      assert.equal(capturedCmd.input.ExpressionAttributeValues[':email'], 'gsi@resqcloud.in');
+    } finally {
+      setDocClientForTests(null);
+      if (origMockMode === undefined) delete process.env.USE_MOCK_MODE;
+      else process.env.USE_MOCK_MODE = origMockMode;
+    }
+  });
+
+  it('signs HS256 JWTs and rejects expired, tampered, unsupported alg, alg:none, missing, malformed, and empty bearer tokens', async () => {
+    const validToken = signToken({
+      id: 'USR-DISP-1',
+      email: 'dispatcher@resqcloud.in',
+      name: 'Priya',
+      role: 'dispatcher',
+      teamId: null,
+    });
+    const decodedHeader = JSON.parse(Buffer.from(validToken.split('.')[0], 'base64url').toString('utf8'));
+    assert.equal(decodedHeader.alg, 'HS256');
+
+    const validRes = await runMiddlewareChain([authenticate, (req, res) => res.json({ user: req.user })], {
+      headers: { authorization: `Bearer ${validToken}` },
+    });
+    assert.equal(validRes.res.statusCode, 200);
+    assert.equal(validRes.res.body.user.role, 'dispatcher');
+
+    // Expired token
+    const expiredToken = jwt.sign(
+      { sub: 'USR-DISP-1', role: 'dispatcher' },
+      process.env.JWT_SECRET,
+      { algorithm: 'HS256', expiresIn: -10 }
+    );
+    const expiredRes = await runMiddlewareChain([authenticate], {
+      headers: { authorization: `Bearer ${expiredToken}` },
+    });
+    assert.equal(expiredRes.res.statusCode, 401);
+
+    // Tampered signature
+    const parts = validToken.split('.');
+    const tamperedSig = parts[2].slice(0, -4) + (parts[2].endsWith('AAAA') ? 'BBBB' : 'AAAA');
+    const tamperedRes = await runMiddlewareChain([authenticate], {
+      headers: { authorization: `Bearer ${parts[0]}.${parts[1]}.${tamperedSig}` },
+    });
+    assert.equal(tamperedRes.res.statusCode, 401);
+
+    // Unsupported algorithm (HS384 signed with same secret)
+    const hs384Token = jwt.sign(
+      { sub: 'USR-DISP-1', role: 'admin' },
+      process.env.JWT_SECRET,
+      { algorithm: 'HS384', expiresIn: '1h' }
+    );
+    const hs384Res = await runMiddlewareChain([authenticate], {
+      headers: { authorization: `Bearer ${hs384Token}` },
+    });
+    assert.equal(hs384Res.res.statusCode, 401);
+
+    // alg: none unsigned token
+    const noneHeader = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
+    const nonePayload = Buffer.from(JSON.stringify({ sub: 'USR-ADMIN-1', role: 'admin' })).toString('base64url');
+    const algNoneToken = `${noneHeader}.${nonePayload}.`;
+    const algNoneRes = await runMiddlewareChain([authenticate], {
+      headers: { authorization: `Bearer ${algNoneToken}` },
+    });
+    assert.equal(algNoneRes.res.statusCode, 401);
+
+    // Missing, malformed, and empty bearer tokens on authenticate and optionalAuthenticate
+    for (const hdr of [{}, { authorization: 'Basic abc123' }, { authorization: 'Bearer ' }, { authorization: 'Bearer    ' }]) {
+      const authRes = await runMiddlewareChain([authenticate], { headers: hdr });
+      assert.equal(authRes.res.statusCode, 401);
+
+      const optRes = await runMiddlewareChain([optionalAuthenticate, (req, res) => res.json({ user: req.user })], {
+        headers: hdr,
+      });
+      assert.equal(optRes.res.statusCode, 200);
+      assert.equal(optRes.res.body.user, null);
+    }
+
+    // optionalAuthenticate sets req.user = null for alg:none / HS384 / expired without crashing
+    for (const badToken of [expiredToken, hs384Token, algNoneToken]) {
+      const optRes = await runMiddlewareChain([optionalAuthenticate, (req, res) => res.json({ user: req.user })], {
+        headers: { authorization: `Bearer ${badToken}` },
+      });
+      assert.equal(optRes.res.statusCode, 200);
+      assert.equal(optRes.res.body.user, null);
+    }
+  });
+});
+
+describe('Batch B Group 3: Secure Tracking IDs, GSI Lookup & Tracking Rate Limiting', () => {
+  const origJwtSecret = process.env.JWT_SECRET;
+  const origNodeEnv = process.env.NODE_ENV;
+  const origMockMode = process.env.USE_MOCK_MODE;
+
+  before(() => {
+    process.env.NODE_ENV = 'development';
+    process.env.JWT_SECRET = 'batch-b-group3-secret-at-least-32-chars';
+    resetMockStore();
+  });
+
+  after(() => {
+    setDocClientForTests(null);
+    if (origJwtSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = origJwtSecret;
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origNodeEnv;
+    if (origMockMode === undefined) delete process.env.USE_MOCK_MODE;
+    else process.env.USE_MOCK_MODE = origMockMode;
+  });
+
+  it('generates 128-bit CSPRNG tracking IDs with dynamic year and UUID internal IDs', async () => {
+    resetMockStore();
+    const year = new Date().getUTCFullYear();
+    const trackingPattern = new RegExp(`^EMG-${year}-[0-9A-F]{32}$`);
+    const uuidPattern = /^INC-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    const seenTrackingIds = new Set();
+    const seenInternalIds = new Set();
+
+    for (let i = 0; i < 5; i++) {
+      const res = await runMiddlewareChain([reportIncident], {
+        body: {
+          type: 'fire',
+          severity: 'high',
+          description: `CSPRNG tracking ID test incident #${i} near MG Road.`,
+          location: { lat: 12.9756, lng: 77.6066, address: 'MG Road, Bengaluru' },
+          reporter: { name: 'Tracking Test Citizen', phone: '+91-99000-88888' },
+        },
+      });
+      assert.equal(res.res.statusCode, 201);
+      const { trackingId, incident } = res.res.body;
+      assert.match(trackingId, trackingPattern);
+      assert.match(incident.id, uuidPattern);
+      assert.equal(seenTrackingIds.has(trackingId), false);
+      assert.equal(seenInternalIds.has(incident.id), false);
+      seenTrackingIds.add(trackingId);
+      seenInternalIds.add(incident.id);
+    }
+
+    // Mock-mode lookup works case-insensitively and returns sanitized public tracking response
+    const [sampleTid] = seenTrackingIds;
+    const foundMock = await getIncidentByTrackingId(sampleTid.toLowerCase());
+    assert.ok(foundMock);
+    assert.equal(foundMock.trackingId, sampleTid);
+    assert.equal(await getIncidentByTrackingId('EMG-2026-NONEXISTENT'), null);
+
+    const publicRes = await runMiddlewareChain([optionalAuthenticate, trackingRateLimiter, getIncidentDetail], {
+      ip: '198.51.100.40',
+      params: { id: sampleTid.toLowerCase() },
+    });
+    assert.equal(publicRes.res.statusCode, 200);
+    assert.equal(publicRes.res.body.incident.reporter, undefined);
+    assert.equal(publicRes.res.body.nearestTeams, undefined);
+    assert.equal(publicRes.res.body.incident.timeline[0].actor, 'Citizen');
+  });
+
+  it('uses QueryCommand on TrackingIdIndex GSI and ConditionExpression on createIncident in DynamoDB mode', async () => {
+    process.env.USE_MOCK_MODE = 'false';
+    const commands = [];
+    setDocClientForTests({
+      send: async (cmd) => {
+        commands.push(cmd);
+        if (cmd.constructor.name === 'GetCommand') {
+          return { Item: undefined };
+        }
+        if (cmd.constructor.name === 'QueryCommand') {
+          if (cmd.input.ExpressionAttributeValues[':tid'] === 'EMG-2026-MISSING') {
+            return { Items: [] };
+          }
+          return {
+            Items: [
+              {
+                id: 'INC-uuid-1',
+                trackingId: 'EMG-2026-ABCDEF1234567890ABCDEF1234567890',
+                type: 'medical',
+                severity: 'high',
+                status: 'reported',
+                createdAt: new Date().toISOString(),
+              },
+            ],
+          };
+        }
+        return {};
+      },
+    });
+
+    try {
+      const byTid = await getIncidentByTrackingId('emg-2026-abcdef1234567890abcdef1234567890');
+      assert.ok(byTid);
+      assert.equal(commands[0].constructor.name, 'QueryCommand');
+      assert.equal(commands[0].input.IndexName, 'TrackingIdIndex');
+      assert.equal(commands[0].input.KeyConditionExpression, 'trackingId = :tid');
+
+      const missing = await getIncidentByTrackingId('EMG-2026-MISSING');
+      assert.equal(missing, null);
+
+      const fallbackById = await getIncidentById('emg-2026-abcdef1234567890abcdef1234567890');
+      assert.ok(fallbackById);
+      assert.equal(commands[2].constructor.name, 'GetCommand');
+      assert.equal(commands[3].constructor.name, 'QueryCommand');
+      assert.equal(commands[3].input.IndexName, 'TrackingIdIndex');
+
+      await createIncident({ id: 'INC-uuid-2', trackingId: 'EMG-2026-TEST', status: 'reported', type: 'fire', severity: 'low' });
+      assert.equal(commands[4].constructor.name, 'PutCommand');
+      assert.equal(commands[4].input.ConditionExpression, 'attribute_not_exists(id)');
+    } finally {
+      setDocClientForTests(null);
+      if (origMockMode === undefined) delete process.env.USE_MOCK_MODE;
+      else process.env.USE_MOCK_MODE = origMockMode;
+    }
+  });
+
+  it('mounts trackingRateLimiter on GET /incidents/:id and limits burst scraping while allowing 5s polling and staff access', async () => {
+    resetMockStore();
+    const incidentLayers = incidentRoutes.stack.filter((l) => l.route);
+    const detailLayer = incidentLayers.find((l) => l.route.path === '/:id' && l.route.methods.get);
+    const names = detailLayer.route.stack.map((s) => s.name);
+    assert.ok(names.indexOf('optionalAuthenticate') >= 0);
+    assert.ok(names.indexOf('optionalAuthenticate') < detailLayer.route.stack.length - 1);
+
+    const trackChain = [optionalAuthenticate, trackingRateLimiter, getIncidentDetail];
+
+    // 120 public tracking polls (e.g. 5s polling over 10 min) succeed; 121st returns 429
+    for (let i = 0; i < 120; i++) {
+      const res = await runMiddlewareChain(trackChain, {
+        ip: '198.51.100.55',
+        params: { id: 'EMG-2026-1002' },
+      });
+      assert.equal(res.res.statusCode, 200);
+    }
+
+    const blocked = await runMiddlewareChain(trackChain, {
+      ip: '198.51.100.55',
+      params: { id: 'EMG-2026-1002' },
+    });
+    assert.equal(blocked.res.statusCode, 429);
+
+    // Authenticated staff on the same IP skip the public tracking rate limit
+    const staffToken = signToken({
+      id: 'USR-DISP-1',
+      email: 'dispatcher@resqcloud.in',
+      name: 'Dispatcher',
+      role: 'dispatcher',
+      teamId: null,
+    });
+    const staffRes = await runMiddlewareChain(trackChain, {
+      ip: '198.51.100.55',
+      headers: { authorization: `Bearer ${staffToken}` },
+      params: { id: 'INC-1002' },
+    });
+    assert.equal(staffRes.res.statusCode, 200);
+    assert.ok(staffRes.res.body.incident.reporter);
+  });
+});
+
+describe('Batch B Final Fixes: Whitespace/Strict Registration, Async Error Forwarding & Mock Duplicate Race', () => {
+  const origJwtSecret = process.env.JWT_SECRET;
+  const origNodeEnv = process.env.NODE_ENV;
+  const origMockMode = process.env.USE_MOCK_MODE;
+
+  before(() => {
+    process.env.NODE_ENV = 'development';
+    process.env.JWT_SECRET = 'batch-b-final-fixes-secret-at-least-32';
+    resetMockStore();
+  });
+
+  after(() => {
+    setDocClientForTests(null);
+    if (origJwtSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = origJwtSecret;
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origNodeEnv;
+    if (origMockMode === undefined) delete process.env.USE_MOCK_MODE;
+    else process.env.USE_MOCK_MODE = origMockMode;
+  });
+
+  it('rejects whitespace-only passwords and unexpected registration fields while allowing normal registration', async () => {
+    resetMockStore();
+
+    for (const blankPass of ['        ', '\t\n      ']) {
+      const res = await runMiddlewareChain([register], {
+        body: { name: 'Blank Pass User', email: 'blankpass@resqcloud.in', password: blankPass },
+      });
+      assert.equal(res.res.statusCode, 400);
+    }
+
+    const unexpectedTeamId = await runMiddlewareChain([register], {
+      body: {
+        name: 'Extra Field User',
+        email: 'extra@resqcloud.in',
+        password: 'ValidPass@123',
+        teamId: 'TEAM-MED-1',
+      },
+    });
+    assert.equal(unexpectedTeamId.res.statusCode, 400);
+
+    const unexpectedFlag = await runMiddlewareChain([register], {
+      body: {
+        name: 'Extra Flag User',
+        email: 'extraflag@resqcloud.in',
+        password: 'ValidPass@123',
+        isAdmin: true,
+      },
+    });
+    assert.equal(unexpectedFlag.res.statusCode, 400);
+
+    // Normal citizen registration (including spaces inside a non-whitespace password) still works
+    const validRes = await runMiddlewareChain([register], {
+      body: {
+        name: 'Normal Citizen',
+        email: 'normal.citizen@resqcloud.in',
+        password: 'My Pass Phrase 99',
+      },
+    });
+    assert.equal(validRes.res.statusCode, 201);
+    assert.equal(validRes.res.body.user.role, 'citizen');
+  });
+
+  it('forwards rejected promises from async incident handlers to Express error middleware', async () => {
+    process.env.USE_MOCK_MODE = 'false';
+    setDocClientForTests({
+      send: async () => {
+        throw new Error('Simulated DynamoDB read failure');
+      },
+    });
+
+    try {
+      // 1. Direct asyncHandler test
+      let caught = null;
+      await asyncHandler(getPublicStats)({}, createExpressMockRes(), (err) => {
+        caught = err;
+      });
+      assert.ok(caught);
+      assert.equal(caught.message, 'Simulated DynamoDB read failure');
+
+      // 2. Full Express app + incidentRoutes -> error middleware test without TCP sockets
+      const req = new http.IncomingMessage(null);
+      req.method = 'GET';
+      req.url = '/api/incidents/public-stats';
+      req.headers = { host: 'localhost' };
+
+      const res = new http.ServerResponse(req);
+      let bodyText = '';
+      res.write = (chunk) => {
+        bodyText += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        return true;
+      };
+      await new Promise((resolve) => {
+        const origEnd = res.end.bind(res);
+        res.end = (chunk, ...rest) => {
+          if (chunk) {
+            bodyText += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+          }
+          origEnd(chunk, ...rest);
+          resolve();
+        };
+        app(req, res);
+      });
+
+      assert.equal(res.statusCode, 500);
+      const parsed = JSON.parse(bodyText);
+      assert.equal(parsed.error, 'Simulated DynamoDB read failure');
+    } finally {
+      setDocClientForTests(null);
+      if (origMockMode === undefined) delete process.env.USE_MOCK_MODE;
+      else process.env.USE_MOCK_MODE = origMockMode;
+    }
+  });
+
+  it('prevents duplicate email creation in mock mode including concurrent registration races', async () => {
+    process.env.USE_MOCK_MODE = 'true';
+    resetMockStore();
+
+    // Direct synchronous check in createUser()
+    await createUser({
+      id: 'USR-MOCK-1',
+      name: 'First',
+      email: 'race@resqcloud.in',
+      role: 'citizen',
+      teamId: null,
+      passwordHash: 'hash1',
+    });
+
+    await assert.rejects(
+      () =>
+        createUser({
+          id: 'USR-MOCK-2',
+          name: 'Second',
+          email: '  RACE@ResQCloud.IN ',
+          role: 'citizen',
+          teamId: null,
+          passwordHash: 'hash2',
+        }),
+      (err) => err.status === 409 && /already registered/i.test(err.message)
+    );
+
+    // Concurrent register() calls for the same email: one 201, one forwarded 409
+    const runWithErrorCapture = async (body) => {
+      const res = createExpressMockRes();
+      let forwardedErr = null;
+      await register({ body }, res, (err) => {
+        forwardedErr = err;
+        res.status(err.status || 500).json({ error: err.message });
+      });
+      return { res, forwardedErr };
+    };
+
+    const [r1, r2] = await Promise.all([
+      runWithErrorCapture({
+        name: 'Concurrent A',
+        email: 'concurrent@resqcloud.in',
+        password: 'ValidPass@123',
+      }),
+      runWithErrorCapture({
+        name: 'Concurrent B',
+        email: 'CONCURRENT@ResQCloud.IN',
+        password: 'ValidPass@123',
+      }),
+    ]);
+
+    const statuses = [r1.res.statusCode, r2.res.statusCode].sort();
+    assert.deepEqual(statuses, [201, 409]);
   });
 });

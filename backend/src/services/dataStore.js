@@ -2,6 +2,7 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import {
   DynamoDBDocumentClient,
   ScanCommand,
+  QueryCommand,
   GetCommand,
   PutCommand,
   UpdateCommand,
@@ -39,6 +40,10 @@ function getDocClient() {
   return docClient;
 }
 
+export function setDocClientForTests(customClient) {
+  docClient = customClient;
+}
+
 // In-memory mock store seeded with realistic Bengaluru data
 const memoryStore = {
   incidents: structuredClone(SEED_INCIDENTS),
@@ -73,22 +78,20 @@ export async function getIncidentById(id) {
     );
     return found ? enrichIncident(found) : null;
   }
-  // Try primary key first, then scan by trackingId
+  // Try primary key first, then query TrackingIdIndex GSI
   const resp = await getDocClient().send(
     new GetCommand({ TableName: TABLES.incidents(), Key: { id } })
   );
   if (resp.Item) return enrichIncident(resp.Item);
-  const scan = await getDocClient().send(
-    new ScanCommand({
-      TableName: TABLES.incidents(),
-      FilterExpression: 'trackingId = :tid',
-      ExpressionAttributeValues: { ':tid': id.toUpperCase() },
-    })
-  );
-  const match = scan.Items?.[0];
-  return match ? enrichIncident(match) : null;
+  return getIncidentByTrackingId(id);
 }
 
+/**
+ * Looks up an incident by trackingId.
+ * In AWS mode, uses QueryCommand on the TrackingIdIndex GSI instead of a full-table Scan.
+ * Note: DynamoDB GSIs are eventually consistent, so an immediate read milliseconds after
+ * creation may briefly lag behind the primary table write.
+ */
 export async function getIncidentByTrackingId(trackingId) {
   const normalized = String(trackingId || '').trim().toUpperCase();
   if (!normalized) return null;
@@ -100,23 +103,37 @@ export async function getIncidentByTrackingId(trackingId) {
     return found ? enrichIncident(found) : null;
   }
 
-  const scan = await getDocClient().send(
-    new ScanCommand({
+  const resp = await getDocClient().send(
+    new QueryCommand({
       TableName: TABLES.incidents(),
-      FilterExpression: 'trackingId = :tid',
+      IndexName: 'TrackingIdIndex',
+      KeyConditionExpression: 'trackingId = :tid',
       ExpressionAttributeValues: { ':tid': normalized },
+      Limit: 1,
     })
   );
-  const match = scan.Items?.[0];
+  const match = resp.Items?.[0];
   return match ? enrichIncident(match) : null;
 }
 
+/**
+ * Persists a new incident.
+ * Note: ConditionExpression protects primary key `id` against overwrites in DynamoDB,
+ * but does not enforce uniqueness on the separate `trackingId` GSI attribute; trackingId
+ * uniqueness relies on 128-bit CSPRNG entropy.
+ */
 export async function createIncident(incident) {
   if (isMockMode()) {
     memoryStore.incidents.unshift(incident);
     return enrichIncident(incident);
   }
-  await getDocClient().send(new PutCommand({ TableName: TABLES.incidents(), Item: incident }));
+  await getDocClient().send(
+    new PutCommand({
+      TableName: TABLES.incidents(),
+      Item: incident,
+      ConditionExpression: 'attribute_not_exists(id)',
+    })
+  );
   return enrichIncident(incident);
 }
 
@@ -213,25 +230,48 @@ export async function updateTeam(id, updates) {
 }
 
 // ---------------- USERS ----------------
+/**
+ * Looks up a user by normalized email.
+ * In AWS mode, uses QueryCommand on the EmailIndex GSI instead of a full-table Scan.
+ * Limitation: DynamoDB GSIs are eventually consistent and do not enforce uniqueness
+ * atomically across concurrent registrations; a conditional write on `id` does not
+ * prevent duplicate `email` items. True atomic email uniqueness requires keying Users
+ * by `email` or writing an email-reservation item inside a TransactWriteCommand.
+ */
 export async function findUserByEmail(email) {
-  const normalized = email.toLowerCase();
+  const normalized = String(email || '').trim().toLowerCase();
+  if (!normalized) return null;
   if (isMockMode()) {
     return memoryStore.users.find((u) => u.email.toLowerCase() === normalized) || null;
   }
-  const scan = await getDocClient().send(
-    new ScanCommand({
+  const resp = await getDocClient().send(
+    new QueryCommand({
       TableName: TABLES.users(),
-      FilterExpression: 'email = :email',
+      IndexName: 'EmailIndex',
+      KeyConditionExpression: 'email = :email',
       ExpressionAttributeValues: { ':email': normalized },
+      Limit: 1,
     })
   );
-  return scan.Items?.[0] || null;
+  return resp.Items?.[0] || null;
 }
 
 export async function createUser(user) {
   if (isMockMode()) {
-    memoryStore.users.push(user);
-    return user;
+    // Synchronous check prevents concurrent in-memory registration races for the same email;
+    // note this applies to Mock Mode only and does not solve concurrent duplicates in DynamoDB.
+    const normalizedEmail = String(user.email || '').trim().toLowerCase();
+    const duplicate = memoryStore.users.some(
+      (u) => String(u.email || '').trim().toLowerCase() === normalizedEmail
+    );
+    if (duplicate) {
+      const err = new Error('Email already registered');
+      err.status = 409;
+      throw err;
+    }
+    const storedUser = { ...user, email: normalizedEmail };
+    memoryStore.users.push(storedUser);
+    return storedUser;
   }
   await getDocClient().send(new PutCommand({ TableName: TABLES.users(), Item: user }));
   return user;
